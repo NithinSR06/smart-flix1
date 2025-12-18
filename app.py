@@ -3,6 +3,7 @@ import pickle
 import requests
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
+from hybrid_recommender import HybridRecommender
 
 # ------------------------------
 # Page Configuration
@@ -16,6 +17,13 @@ st.set_page_config(
 # ------------------------------
 # Session State Initialization
 # ------------------------------
+if "logged_in" not in st.session_state:
+    st.session_state.logged_in = False
+if "username" not in st.session_state:
+    st.session_state.username = None
+if "user_id" not in st.session_state:
+    st.session_state.user_id = None
+
 if "history" not in st.session_state:
     st.session_state.history = []  # Stores movie_id of recently viewed movies
 if "mode" not in st.session_state:
@@ -24,6 +32,7 @@ if "selected_movie" not in st.session_state:
     st.session_state.selected_movie = None
 if "random_movie" not in st.session_state:
     st.session_state.random_movie = None
+
 
 # ------------------------------
 # TMDB API and Helper Functions
@@ -51,8 +60,9 @@ def requests_retry_session(
 
 def fetch_poster(movie_id):
     try:
-        url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={TMDB_API_KEY}"
-        response = requests_retry_session().get(url)
+        url = f"https://api.themoviedb.org/3/movie/{movie_id}"
+        headers = {"Authorization": f"Bearer {TMDB_API_KEY}", "accept": "application/json"}
+        response = requests_retry_session().get(url, headers=headers)
         if response.status_code == 200:
             data = response.json()
             poster_path = data.get("poster_path")
@@ -64,8 +74,9 @@ def fetch_poster(movie_id):
 
 def fetch_trailer(movie_id):
     try:
-        url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos?api_key={TMDB_API_KEY}"
-        response = requests_retry_session().get(url)
+        url = f"https://api.themoviedb.org/3/movie/{movie_id}/videos"
+        headers = {"Authorization": f"Bearer {TMDB_API_KEY}", "accept": "application/json"}
+        response = requests_retry_session().get(url, headers=headers)
         if response.status_code == 200:
             for video in response.json().get("results", []):
                 if video.get("type") == "Trailer" and video.get("site") == "YouTube":
@@ -76,8 +87,9 @@ def fetch_trailer(movie_id):
 
 def get_movie_details(movie_id):
     try:
-        url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={TMDB_API_KEY}&append_to_response=credits,videos"
-        response = requests_retry_session().get(url)
+        url = f"https://api.themoviedb.org/3/movie/{movie_id}?append_to_response=credits,videos"
+        headers = {"Authorization": f"Bearer {TMDB_API_KEY}", "accept": "application/json"}
+        response = requests_retry_session().get(url, headers=headers)
         if response.status_code == 200:
             data = response.json()
             # Directors
@@ -149,13 +161,15 @@ def update_history(movie_id):
         if len(st.session_state.history) > 5:
             st.session_state.history.pop(0)
 
-def get_trending_movies():
+@st.cache_data(ttl=3600)  # Cache for 1 hour
+def get_trending_movies(time_window="week"):
     try:
-        url = f"https://api.themoviedb.org/3/trending/movie/week?api_key={TMDB_API_KEY}"
-        response = requests_retry_session().get(url)
+        url = f"https://api.themoviedb.org/3/trending/movie/{time_window}"
+        headers = {"Authorization": f"Bearer {TMDB_API_KEY}", "accept": "application/json"}
+        response = requests_retry_session().get(url, headers=headers)
         if response.status_code == 200:
             data = response.json()
-            trending = data.get("results", [])[:5]
+            trending = data.get("results", [])
             trending_list = []
             for movie in trending:
                 trending_list.append({
@@ -176,284 +190,301 @@ def get_trending_movies():
 movies = pickle.load(open("model_files/movie_list.pkl", "rb"))
 similarity = pickle.load(open("model_files/similarity.pkl", "rb"))
 
-# ------------------------------
-# UI Configuration and Header
-# ------------------------------
-st.markdown("""
-    <h1 style='text-align: center; color: #FF4B4B; margin-bottom: 0.5em;'>
-        Let’s Find the Perfect Movie that Matches Your Vibe!🎬
-    </h1>
-    <p style='text-align: center; color: #7f8c8d; font-size: 1.5rem; margin-top: 0;'>
-        Just pick a title and let us do the magic ✨
-    </p>
+# Initialize Hybrid Recommender (Lazily or on startup)
+@st.cache_resource
+def get_hybrid_engine():
+    return HybridRecommender()
 
-""", unsafe_allow_html=True)
-
-st.markdown("---")
+hybrid_engine = get_hybrid_engine()
 
 # ------------------------------
-# Trending Movies Section
-# ------------------------------
-st.markdown("""
-    <h2 style='text-align: center; color: #FF4B4B; margin-bottom: 1rem;'>
-        🔥 Now Trending
-    </h2>
-""", unsafe_allow_html=True)
-
-trending_movies = get_trending_movies()
-trending_cols = st.columns(5)
-for idx, movie in enumerate(trending_movies):
-    with trending_cols[idx]:
-        if movie.get("poster"):
-            st.image(movie["poster"], use_container_width=True)
-        # Now simply display the movie title (centered) without a button
-        st.markdown(f"<p style='text-align:center;'>{movie['title']}</p>", unsafe_allow_html=True)
-
-st.markdown("<br>", unsafe_allow_html=True)
-
-st.markdown("---")
-
-# ------------------------------
-# Main Selection Section
+# View Controllers
 # ------------------------------
 
-col_search, col_spacer, col_surprise = st.columns([3, 1, 2])
+def login_page():
+    st.markdown("""
+        <div style='text-align: center; margin-top: 5rem;'>
+            <h1 style='color: #FF4B4B;'>🎬 SmartFlix</h1>
+            <p style='font-size: 1.2rem; margin-bottom: 2rem;'>
+                Your Personal AI Movie Butler
+            </p>
+        </div>
+    """, unsafe_allow_html=True)
 
-with col_search:
-    st.subheader("🔍 Search for a Movie")
-    selected_movie = st.selectbox("Type to search...", movies["title"].values, key="select_movie", help="Start typing to find your movie")
-    if st.button("Show Details & Recommendations", key="show_details"):
-        st.session_state.mode = "search"
-        st.session_state.selected_movie = selected_movie
-        st.balloons()
-
-with col_surprise:
-    st.subheader("🎭 Let the Algorithm Decide!")
-    if st.button("Surprise Me!", key="surprise_me"):
-        st.session_state.mode = "surprise"
-        st.session_state.random_movie = get_random_movie()
-        st.balloons()
-
-st.markdown("<br>", unsafe_allow_html=True)
-
-# ------------------------------
-# Content Section: Movie Details & Recommendations
-# ------------------------------
-if "mode" in st.session_state and st.session_state.mode:
-    if st.session_state.mode == "search":
-        movie_title = st.session_state.selected_movie
-        movie_row = movies[movies["title"] == movie_title].iloc[0]
-        movie_id = movie_row.movie_id
-        update_history(movie_id)
-        details = get_movie_details(movie_id)
-        trailer_url = fetch_trailer(movie_id)
-
-        st.markdown("<div style='border-top: 2px solid #eee; margin: 2rem 0;'></div>", unsafe_allow_html=True)
-        # Highlighting the movie name in red using HTML inside the markdown
-        st.markdown(f"<h2>🎬 Details for: <span style='color: #FF4B4B;'>{movie_title}</span></h2>", unsafe_allow_html=True)
-
-        # Display poster and details side-by-side
-        detail_col_left, detail_col_right = st.columns([1, 2])
-        with detail_col_left:
-            poster = fetch_poster(movie_id)
-            if poster:
-                st.image(poster, use_container_width=True)
-        with detail_col_right:
-            if details:
-                # Group 1: Ratings & Runtime
-                st.markdown("#### Ratings & Runtime")
-                info_cols = st.columns([1, 1, 1])
-                with info_cols[0]:
-                    rating = details.get('rating', 'N/A')
-                    st.markdown(f"**Rating:** <span style='color:green;'>{rating}</span>/10", unsafe_allow_html=True)
-                with info_cols[1]:
-                    vote_count = details.get('vote_count', 'N/A')
-                    st.markdown(f"**No. of Ratings:** <span style='color:green;'>{vote_count}</span>", unsafe_allow_html=True)
-                with info_cols[2]:
-                    runtime = f"{details.get('runtime', 'N/A')} mins" if details.get('runtime') else "N/A"
-                    st.markdown(f"**Runtime:** <span style='color:green;'>{runtime}</span>", unsafe_allow_html=True)
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Tagline in a blue info box
-                if details.get("tagline"):
-                    st.info(details["tagline"])
-                # Overview
-                st.markdown("**Overview:**")
-                st.write(details.get("overview", "N/A"))
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Group 2: Release & Financials
-                st.markdown("#### Release & Financials")
-                row1_cols = st.columns([1, 1, 1])
-                with row1_cols[0]:
-                    st.markdown(f"**Release Date:** {details.get('release_date', 'N/A')}")
-                with row1_cols[1]:
-                    st.markdown(f"**Budget:** {details.get('budget', 'N/A')}")
-                with row1_cols[2]:
-                    st.markdown(f"**Revenue:** {details.get('revenue', 'N/A')}")
-                    
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Group 3: Production Details
-                st.markdown("#### Production Details")
-                row2_cols = st.columns([1, 1, 1])
-                with row2_cols[0]:
-                    st.markdown(f"**Genres:** {details.get('genres', 'N/A')}")
-                with row2_cols[1]:
-                    st.markdown(f"**Available in:** {details.get('available_in', 'N/A')}")
-                with row2_cols[2]:
-                    st.markdown(f"**Directed by:** {details.get('director', 'N/A')}")
-                    
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Cast Section
-                if details.get("cast"):
-                    st.markdown("#### Cast")
-                    cast_cols = st.columns(len(details["cast"]))
-                    for idx, actor in enumerate(details["cast"]):
-                        with cast_cols[idx]:
-                            if actor.get("profile"):
-                                st.image(actor["profile"], use_container_width=True)
-                            st.caption(f"{actor.get('name')} as {actor.get('character')}")
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        st.markdown("### 🔐 Login / Register")
+        username = st.text_input("Enter your username", placeholder="e.g. johndoe")
+        if st.button("Access Dashboard", use_container_width=True):
+            if username:
+                user_id = hybrid_engine.get_or_create_user(username)
+                st.session_state.logged_in = True
+                st.session_state.username = username
+                st.session_state.user_id = user_id
+                st.rerun()
             else:
-                st.error("Could not retrieve movie details. Please try another movie.")
+                st.warning("Please enter a username.")
+        
+        st.info("💡 Note: If the username doesn't exist, a new account will be created automatically.")
 
-            if trailer_url:
-                with st.expander("Watch Trailer"):
-                    st.video(trailer_url)
+def dashboard_page():
+    # Header
+    st.markdown(f"""
+        <h1 style='text-align: center; color: #FF4B4B; margin-bottom: 0.5em;'>
+            Welcome back, {st.session_state.username}! 👋
+        </h1>
+    """, unsafe_allow_html=True)
+    
+    # ------------------------------
+    # Sidebar: User Profile, Logout & Ratings
+    # ------------------------------
+    with st.sidebar:
+        st.header("👤 User Profile")
+        st.write(f"**Username:** {st.session_state.username}")
+        st.write(f"**User ID:** {st.session_state.user_id}")
+        
+        if st.button("Logout"):
+            st.session_state.logged_in = False
+            st.session_state.username = None
+            st.session_state.user_id = None
+            st.rerun()
 
-        # Display Recommendations
-        with st.spinner("Fetching Recommendations..."):
-            recommendations = recommend(movie_title)
-        st.markdown("<div style='border-top: 2px solid #eee; margin: 2rem 0;'></div>", unsafe_allow_html=True)
-        st.subheader("🚀 Recommended Movies")
-        rec_cols = st.columns([1, 1, 1])
-        for idx, rec in enumerate(recommendations):
-            with rec_cols[idx % 3]:
-                st.image(rec["poster"], use_container_width=True)
-                st.markdown(f"<p style='text-align:center;'><strong>{rec['title']}</strong></p>", unsafe_allow_html=True)
-                if rec.get("trailer"):
-                    with st.expander("Trailer"):
-                        st.video(rec["trailer"])
-                        
-    elif st.session_state.mode == "surprise":
-        random_data = st.session_state.random_movie
-        movie_title = random_data["title"]
-        movie_id = random_data.get("movie_id")
-        if not movie_id:
-            movie_row = movies[movies["title"] == movie_title].iloc[0]
-            movie_id = movie_row.movie_id
-        update_history(movie_id)
-        details = get_movie_details(movie_id)
-        trailer_url = fetch_trailer(movie_id)
-
-        st.markdown("<div style='border-top: 2px solid #eee; margin: 2rem 0;'></div>", unsafe_allow_html=True)
-        # Highlighting the movie name in red using HTML inside the markdown
-        st.markdown(f"<h2>🎉 Your Surprise Movie: <span style='color: #FF4B4B;'>{movie_title}</span></h2>", unsafe_allow_html=True)
-
-        detail_col_left, detail_col_right = st.columns([1, 2])
-        with detail_col_left:
-            poster = fetch_poster(movie_id)
-            if poster:
-                st.image(poster, use_container_width=True)
-        with detail_col_right:
-            if details:
-                # Group 1: Ratings & Runtime
-                st.markdown("#### Ratings & Runtime")
-                info_cols = st.columns([1, 1, 1])
-                with info_cols[0]:
-                    rating = details.get('rating', 'N/A')
-                    st.markdown(f"**Rating:** <span style='color:green;'>{rating}</span>/10", unsafe_allow_html=True)
-                with info_cols[1]:
-                    vote_count = details.get('vote_count', 'N/A')
-                    st.markdown(f"**No. of Ratings:** <span style='color:green;'>{vote_count}</span>", unsafe_allow_html=True)
-                with info_cols[2]:
-                    runtime = f"{details.get('runtime', 'N/A')} mins" if details.get('runtime') else "N/A"
-                    st.markdown(f"**Runtime:** <span style='color:green;'>{runtime}</span>", unsafe_allow_html=True)
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Tagline in a blue info box
-                if details.get("tagline"):
-                    st.info(details["tagline"])
-                # Overview
-                st.markdown("**Overview:**")
-                st.write(details.get("overview", "N/A"))
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Group 2: Release & Financials
-                st.markdown("#### Release & Financials")
-                row1_cols = st.columns([1, 1, 1])
-                with row1_cols[0]:
-                    st.markdown(f"**Release Date:** {details.get('release_date', 'N/A')}")
-                with row1_cols[1]:
-                    st.markdown(f"**Budget:** {details.get('budget', 'N/A')}")
-                with row1_cols[2]:
-                    st.markdown(f"**Revenue:** {details.get('revenue', 'N/A')}")
-                    
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Group 3: Production Details
-                st.markdown("#### Production Details")
-                row2_cols = st.columns([1, 1, 1])
-                with row2_cols[0]:
-                    st.markdown(f"**Genres:** {details.get('genres', 'N/A')}")
-                with row2_cols[1]:
-                    st.markdown(f"**Available in:** {details.get('available_in', 'N/A')}")
-                with row2_cols[2]:
-                    st.markdown(f"**Directed by:** {details.get('director', 'N/A')}")
-                    
-                st.markdown("<br>", unsafe_allow_html=True)
-                # Cast Section
-                if details.get("cast"):
-                    st.markdown("#### Cast")
-                    cast_cols = st.columns(len(details["cast"]))
-                    for idx, actor in enumerate(details["cast"]):
-                        with cast_cols[idx]:
-                            if actor.get("profile"):
-                                st.image(actor["profile"], use_container_width=True)
-                            st.caption(f"{actor.get('name')} as {actor.get('character')}")
+        st.markdown("---")
+        
+        st.subheader("⭐ Rate a Movie")
+        rate_movie_name = st.selectbox("Select movie to rate:", movies['title'].values, key="rate_movie_select")
+        rating_val = st.slider("Your Rating", 1, 5, 3)
+        
+        if st.button("Submit Rating"):
+            success, msg = hybrid_engine.add_user_rating(st.session_state.user_id, rate_movie_name, rating_val)
+            if success:
+                st.success(msg)
             else:
-                st.error("Could not retrieve movie details. Please try another movie.")
-
-            if trailer_url:
-                with st.expander("Watch Trailer"):
-                    st.video(trailer_url)
-
-# ------------------------------
-# Sidebar: Recently Viewed
-# ------------------------------
-
-with st.sidebar:
-    st.header("🕒 Recently Viewed")
-    if st.session_state.history:
-        for i, hist_id in enumerate(reversed(st.session_state.history)):
-            movie_row = movies[movies["movie_id"] == hist_id].iloc[0]
-            hist_title = movie_row["title"]
-            hist_poster = fetch_poster(hist_id)
+                st.error(msg)
+        
+        st.markdown("---")
+        st.subheader("📜 Recent Ratings")
+        rated_movies = hybrid_engine.get_user_rated_movies(st.session_state.user_id)
+        if rated_movies:
+            for item in rated_movies[-5:]: # Show last 5
+                st.caption(f"{item['title']} - {item['rating']}⭐")
+        else:
+            st.caption("No ratings yet.")
             
-            # Create a container for each history item
-            history_container = st.container()
-            with history_container:
+        st.markdown("---")
+        st.header("🕒 Recently Viewed")
+        if st.session_state.history:
+              for i, hist_id in enumerate(reversed(st.session_state.history)):
+                movie_row = movies[movies["movie_id"] == hist_id].iloc[0]
+                hist_title = movie_row["title"]
+                hist_poster = fetch_poster(hist_id)
+                # Create a container for each history item
                 if hist_poster:
-                    st.image(hist_poster, width=100)
-                
-                # Use a unique key format and update both selectbox states
-                if st.button(
-                    hist_title, 
-                    key=f"hist_{hist_id}_{i}",
-                    use_container_width=True
-                ):
+                     st.image(hist_poster, width=100)
+                if st.button(hist_title, key=f"hist_{hist_id}_{i}", use_container_width=True):
                     st.session_state.mode = "search"
                     st.session_state.selected_movie = hist_title
-                    st.session_state.select_movie = hist_title  # Sync selectbox value
-                    st.balloons()
-                    st.experimental_rerun()
+                    st.rerun()
+        else:
+            st.write("No history yet.")
+
+    # ------------------------------
+    # Real-Time Trending (Taste-Aware)
+    # ------------------------------
+    st.subheader("📈 Real-Time Trending")
+    
+    col_t1, col_t2 = st.columns([1, 4])
+    with col_t1:
+        time_window = st.select_slider(
+            "Time Window",
+            options=["day", "week"],
+            value="week",
+            format_func=lambda x: "Today" if x == "day" else "This Week"
+        )
+    
+    trending_raw = get_trending_movies(time_window)
+    
+    # Taste-Aware Ranking
+    with st.spinner("Personalizing specific trends based on your taste..."):
+        # We process 'trending_raw' to re-order if we have user history
+        # We only take top 10 from the re-ranked list to display
+        personalized_trending = hybrid_engine.rank_trending_movies(trending_raw, st.session_state.user_id)
+        final_trending_display = personalized_trending[:5]
+
+    t_cols = st.columns(5)
+    for idx, movie in enumerate(final_trending_display):
+        with t_cols[idx]:
+             if movie.get("poster"):
+                 st.image(movie["poster"], use_container_width=True)
+             st.caption(movie['title'])
+             
+    if final_trending_display != trending_raw[:5]:
+        st.caption("✨ These trending movies are sorted based on your personal taste profile!")
     else:
-        st.write("No history yet.")
+        st.caption("Rate more movies to see personalized trending sorting!")
+
+    st.markdown("---")
+
+    # ------------------------------
+    # "Recommended For You" Section (Cold Start / Personalization)
+    # ------------------------------
+    st.subheader("🔥 Recommended for You (Collaborative)")
+    
+    # If new user (no ratings), show trending or popular. If ratings exist, show CF.
+    # Note: get_collaborative_recommendations returns empty if no predictions found or no history
+    personal_recs = hybrid_engine.get_collaborative_recommendations(st.session_state.user_id, top_n=5)
+    
+    if personal_recs:
+        # Show personalized
+        cols = st.columns(5)
+        for idx, (rid, score) in enumerate(list(personal_recs.items())[:5]):
+             with cols[idx]:
+                poster = fetch_poster(rid)
+                try:
+                    title = movies[movies.movie_id == rid].iloc[0].title
+                    st.image(poster, use_container_width=True)
+                    st.caption(f"{title}")
+                except:
+                    pass
+    else:
+        st.info("Start rating movies in the sidebar to populate this section!")
+
+    st.markdown("---")
+
+    # ------------------------------
+    # Main Search / Hybrid Section
+    # ------------------------------
+    st.subheader("⚙️ Explore & Search")
+    rec_method = st.radio(
+        "Choose Recommendation Method:",
+        ("Content-Based", "Collaborative Filtering (SVD)", "Hybrid Approach"),
+        horizontal=True
+    )
+
+    alpha_val = 0.5
+    if rec_method == "Hybrid Approach":
+        alpha_val = st.slider("Hybrid Weight (Alpha)", 0.0, 1.0, 0.5, 
+                help="0.0 = Pure Collaborative, 1.0 = Pure Content-Based")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    col_search, col_spacer, col_surprise = st.columns([3, 1, 2])
+
+    with col_search:
+        st.subheader("🔍 Search for a Movie")
+        selected_movie = st.selectbox("Type to search...", movies["title"].values, key="select_movie")
+        if st.button("Show Details & Recommendations", key="show_details"):
+            st.session_state.mode = "search"
+            st.session_state.selected_movie = selected_movie
+            # Reset surprise state
+            st.session_state.random_movie = None
+            st.rerun()
+
+    with col_surprise:
+        st.subheader("🎭 Let the Algorithm Decide!")
+        if st.button("Surprise Me!", key="surprise_me"):
+            st.session_state.mode = "surprise"
+            st.session_state.random_movie = get_random_movie()
+            st.rerun()
+
+    # ------------------------------
+    # Logic to Display Details
+    # ------------------------------
+    if st.session_state.mode:
+        movie_title = None
+        details = None
+        trailer_url = None
+        movie_id = None
+        
+        if st.session_state.mode == "search":
+             movie_title = st.session_state.selected_movie
+             movie_row = movies[movies["title"] == movie_title].iloc[0]
+             movie_id = movie_row.movie_id
+        elif st.session_state.mode == "surprise" and st.session_state.random_movie:
+             movie_title = st.session_state.random_movie["title"]
+             movie_id = st.session_state.random_movie["movie_id"]
+
+        if movie_id:
+            update_history(movie_id)
+            details = get_movie_details(movie_id)
+            trailer_url = fetch_trailer(movie_id)
+
+            st.markdown("<div style='border-top: 2px solid #eee; margin: 2rem 0;'></div>", unsafe_allow_html=True)
+            st.markdown(f"<h2>🎬 Details for: <span style='color: #FF4B4B;'>{movie_title}</span></h2>", unsafe_allow_html=True)
+
+            # Details Layout
+            detail_col_left, detail_col_right = st.columns([1, 2])
+            with detail_col_left:
+                poster = fetch_poster(movie_id)
+                if poster:
+                    st.image(poster, use_container_width=True)
+            with detail_col_right:
+                if details:
+                    st.markdown("#### Ratings & Runtime")
+                    info_cols = st.columns([1, 1, 1])
+                    with info_cols[0]:
+                        rating = details.get('rating', 'N/A')
+                        st.markdown(f"**Rating:** <span style='color:green;'>{rating}</span>/10", unsafe_allow_html=True)
+                    with info_cols[1]:
+                         st.markdown(f"**Votes:** {details.get('vote_count', 'N/A')}")
+                    with info_cols[2]:
+                        st.markdown(f"**Runtime:** {details.get('runtime', 'N/A')} mins")
+                    
+                    st.write(details.get("overview", "N/A"))
+                    st.text(f"Genres: {details.get('genres', 'N/A')}")
+                    st.text(f"Cast: {', '.join([c['name'] for c in details.get('cast', [])])}")
+                
+                if trailer_url:
+                    st.video(trailer_url)
+
+            # Recommendations Logic
+            st.markdown("### 🚀 Recommendations")
+            with st.spinner("Calculating..."):
+                recommendations = []
+                
+                if rec_method == "Content-Based":
+                     for r in recommend(movie_title):
+                         recommendations.append(r)
+                
+                elif rec_method == "Collaborative Filtering (SVD)":
+                    rec_dict = hybrid_engine.get_collaborative_recommendations(st.session_state.user_id, top_n=5)
+                    for rid in rec_dict.keys():
+                        try:
+                            rtitle = movies[movies.movie_id == rid].iloc[0].title
+                            recommendations.append({
+                                "title": rtitle,
+                                "poster": fetch_poster(rid),
+                                "trailer": fetch_trailer(rid)
+                            })
+                        except: pass
+                
+                elif rec_method == "Hybrid Approach":
+                    rec_data = hybrid_engine.hybrid_recommendation(st.session_state.user_id, movie_title, alpha=alpha_val, top_n=5)
+                    for r in rec_data:
+                         recommendations.append({
+                            "title": r['title'],
+                            "poster": fetch_poster(r['movie_id']),
+                            "trailer": fetch_trailer(r['movie_id'])
+                        })
+
+            # Display Recs
+            rc1, rc2, rc3, rc4, rc5 = st.columns(5)
+            cols = [rc1, rc2, rc3, rc4, rc5]
+            for idx, rec in enumerate(recommendations[:5]):
+                 with cols[idx]:
+                     if rec['poster']: st.image(rec['poster'], use_container_width=True)
+                     st.caption(rec['title'])
+
+# ------------------------------
+# Main App Flow
+# ------------------------------
+if st.session_state.logged_in:
+    dashboard_page()
+else:
+    login_page()
+
 
 # ------------------------------
 # Footer
 # ------------------------------
 st.markdown("<div style='border-top: 2px solid #eee; margin: 2rem 0;'></div>", unsafe_allow_html=True)
-st.markdown("""
-    <div style='text-align: center; color: #888; padding: 10px; font-size: 1rem;'>
-          Made with ♥️ by  <strong>Harshal Kumawat</strong>
-    </div>
-""", unsafe_allow_html=True)
